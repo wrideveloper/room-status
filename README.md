@@ -24,6 +24,7 @@ real time, what every room and interviewer is doing.
 - [Database and migrations](#database-and-migrations)
 - [Data sources](#data-sources)
 - [Realtime transport](#realtime-transport)
+- [Origin validation and WebSocket policy](#origin-validation-and-websocket-policy)
 - [Interview session lifecycle](#interview-session-lifecycle)
 - [Deployment](#deployment)
 - [Troubleshooting](#troubleshooting)
@@ -35,7 +36,7 @@ real time, what every room and interviewer is doing.
 ## What it does
 
 - **Landing page** (`/`): links to Interviewer and Monitoring, plus an admin
-  broadcast dialog that pushes a message to every interviewer.
+  broadcast dialog that sends a message to connected interviewer consoles.
 - **Register** (`/register`): an interviewer picks their name and room.
 - **Interviewer console** (`/room/:id`): a 15 minute interview timer, an embedded
   Google Form prefilled with the interviewer and participant names, a break mode,
@@ -133,11 +134,17 @@ Create a `.env` file in the repo root:
 
 ```
 GOOGLE_FORM_EMBED_URL=<google form viewform url with prefill placeholders>
+WS_ALLOWED_ORIGINS=<optional comma-separated browser origins>
 ```
 
 - `GOOGLE_FORM_EMBED_URL` is read at **build time**. It must contain the two
   placeholders `{interviewer}` and `{interviewee}`. The app substitutes the
   names into those placeholders and sets the result as the iframe `src`.
+- `WS_ALLOWED_ORIGINS` is optional and read at runtime by the Worker. It is a
+  comma-separated list of extra browser origins that may open room WebSockets,
+  in addition to the origin serving the request. It is non-secret: do not put
+  credentials or tokens here. See
+  [Origin validation and WebSocket policy](#origin-validation-and-websocket-policy).
 
 See the `.env.example` file for the shape. See
 [Google Form prefill](#google-form-prefill) for how the entry IDs work.
@@ -241,6 +248,26 @@ Tables:
   `interview_started_at`, `updated_at`.
 - `interviewees`: `id` (autoincrement), `name`. Participant roster used by the
   console.
+- `realtime_channels`: `id` (text primary key) and `revision` (integer, not
+  null, default `0`). One monotonic revision per realtime channel.
+
+### Realtime revision channel
+
+`realtime_channels` is created by migration `0003_closed_big_bertha.sql`, which
+also seeds the `"0"` channel at revision `0`. The row is independent of
+`interviewers`, so clearing the roster never removes or resets it.
+
+Every roster mutation and its `revision = revision + 1` bump must commit as one
+atomic unit:
+
+- **D1** uses `db.batch([...writes, revision bump, revision read])`.
+- **SQLite/better-sqlite3** uses a synchronous `db.transaction`.
+
+The committed revision is read inside the same unit and then published with the
+post-commit status fanout. If any statement fails, the unit rolls back and
+neither the roster nor the revision changes. Reads that return
+`{ revision, interviewersByRoom }` also use one batch/transaction so the two
+values are consistent.
 
 ## Data sources
 
@@ -265,11 +292,15 @@ Tables:
 ## Realtime transport
 
 Both runtimes expose the same client API (`subscribeToRoom` in
-`app/lib/realtime.ts`) and the same message shapes:
+`app/lib/realtime.ts`) and the same server-originated message shapes:
 
 ```ts
 type RoomMessage =
-  | { type: "status"; interviewersByRoom: Record<string, Interviewer[]> }
+  | {
+      type: "status";
+      revision: number;
+      interviewersByRoom: Record<string, Interviewer[]>;
+    }
   | { type: "broadcast"; message: string };
 ```
 
@@ -287,6 +318,138 @@ sets to `ws` or `sse` based on `APP_TARGET`.
 Note: all clients currently subscribe to a single channel. The client uses room
 id `"0"` and `notify.server.ts` defaults to `DEFAULT_ROOM_ID = "0"`, so broadcasts
 are global rather than per room.
+
+### Receive-only protocol
+
+Clients are subscribers only. The server sends `status` and `broadcast` frames;
+clients never publish either one, and client text or binary frames are ignored
+rather than relayed to peers.
+
+- The only client frame with an effect is the exact token `ping`. The Durable
+  Object's auto-response answers it with the exact token `pong`; this heartbeat
+  is transport-level, not a JSON protocol message.
+- Unsupported or malformed client frames are dropped. A client cannot change
+  another client's view (or the monitoring board) by sending a crafted `status`
+  or `broadcast` frame.
+- This receive-only restriction is a transport rule, not authentication. See
+  [Origin validation and WebSocket policy](#origin-validation-and-websocket-policy)
+  and [Known gaps and handover notes](#known-gaps-and-handover-notes).
+
+### Heartbeat, reconnect, and resync
+
+- **Heartbeat**: the client sends `ping` every 30 seconds while the socket is
+  open and expects a `pong` within 15 seconds. Any inbound frame counts as
+  liveness. If no pong arrives in time, the client treats the connection as
+  stale, closes it, and reconnects.
+- **Visibility and network**: the heartbeat pauses while the tab is hidden and
+  resumes when it becomes visible, so a throttled background tab is not declared
+  stale. Browser `online`/`offline` events pause retries and trigger a single
+  immediate reconnect when connectivity returns.
+- **Reconnect**: an unexpected disconnect retries with capped, full-jitter
+  backoff. The retry window starts at 1 second, doubles per failed attempt, and
+  is capped at 30 seconds; each delay is a random point in that window (with a
+  100 ms floor). A successful open resets the retry state. Normal completion and
+  policy/authorization close codes (for example `1000`, `1003`, `1008`, `1009`,
+  `4001`, `4003`, `4401`, `4403`) stop retrying.
+- **Resync on every reopen**: each successful open (the initial one and every
+  reconnect) triggers a fresh `GET /api/room` read. Reconnecting restores the
+  subscription; it does not replay frames missed while disconnected.
+
+### Connection states
+
+`subscribeToRoom` reports progress through `onState`:
+
+| State          | Meaning                                                             |
+|----------------|---------------------------------------------------------------------|
+| `connecting`   | The first connection attempt is in progress.                        |
+| `open`         | The socket is open and the heartbeat is running.                    |
+| `reconnecting` | The previous socket was lost and a replacement is pending.          |
+| `offline`      | No live socket: the browser is offline or retries are paused.       |
+
+The monitoring board derives a fifth display state, `stale`, when the transport
+is `offline` but a snapshot has already loaded. It keeps showing the last known
+data with an explicit "offline, showing last data" indicator instead of blanking
+the board. The interviewer console shows `connecting`, `open`, `reconnecting`,
+and `offline`.
+
+### Revisioned status and ordering
+
+Status frames carry the whole roster (not field-level deltas) plus a monotonic
+`revision`, so an older frame can never overwrite a newer one. Example:
+
+```json
+{
+  "type": "status",
+  "revision": 12,
+  "interviewersByRoom": {
+    "lpy-4": [
+      {
+        "id": "a1b2c3",
+        "name": "Interviewer",
+        "room": "lpy-4",
+        "status": "interviewing",
+        "interviewee": "Participant",
+        "interview_started_at": 1765500000000,
+        "updated_at": 1765500000000
+      }
+    ]
+  }
+}
+```
+
+`GET /api/room` returns the same `{ revision, interviewersByRoom }` shape from
+one committed read, so a client never pairs a revision from one write with a
+roster from another. Clients apply a status only when its revision is a finite,
+non-negative integer strictly greater than the last applied revision. Equal or
+duplicate revisions, stale or out-of-order frames, malformed revisions, and
+superseded resync responses are ignored. The initial loader revision is the
+baseline, so a first resync at an equal revision is a no-op.
+
+`DELETE /api/room` deletes every interviewer row and advances the revision in
+one transaction, then returns `204` with no body. The monitoring client does not
+clear its state optimistically: it re-reads the snapshot and lets the newer
+revision empty the board. Because the revision lives in a separate table,
+deleting all interviewers never resets it.
+
+### Broadcast delivery
+
+`POST /api/room/:id/broadcast` accepts a plain-text body. The body is trimmed
+once, then:
+
+- blank or whitespace-only input returns `400`;
+- input over **4096 UTF-8 bytes** returns `413` (the limit is bytes, not
+  characters, so multibyte text counts more);
+- accepted messages are fanned out to the sockets connected at that moment; a
+  failed delivery to the Durable Object returns `502`.
+
+Fanout is best-effort and partial delivery is normal: a closing or failed socket
+is counted and skipped while open subscribers still receive the frame. A success
+response means the server accepted the message, not that every client received
+it. Broadcasts sent while a client is disconnected are not queued or replayed
+when it reconnects; only live sockets receive them.
+
+## Origin validation and WebSocket policy
+
+WebSocket upgrades are intercepted in `workers/app.ts` before React Router. A
+request must be `GET /api/room/:id/ws` with `Upgrade: websocket`; other shapes
+are rejected (`400`/`404`) or passed through to the app.
+
+For browser upgrades, the `Origin` header must exactly match either:
+
+- the public origin serving the request, or
+- one entry in the comma-separated `WS_ALLOWED_ORIGINS` allowlist.
+
+A missing `Origin` is allowed as a non-browser compatibility path. An invalid
+origin or a disallowed cross-site origin is rejected with `403`.
+
+`WS_ALLOWED_ORIGINS` is optional, non-secret runtime configuration (see
+[Environment variables](#environment-variables)); invalid entries are ignored.
+Use it for extra trusted origins such as a preview host.
+
+This check is cross-site WebSocket hijacking protection, **not authentication**.
+Browsers always send `Origin`, but non-browser clients can omit or forge it, and
+the check does not establish who the caller is. It also does not apply to the
+HTTP API.
 
 ## Interview session lifecycle
 
@@ -387,8 +550,12 @@ default local flow use D1.
 
 These are intentional for the event but worth knowing before extending the app:
 
-- **No authentication.** Any client can hit any `/room/:id` or the API. This is
-  acceptable for a trusted, on-site event but must change for anything public.
+- **No authentication.** Any client can hit any `/room/:id`, the HTTP mutation
+  routes, `/api/room`, and the broadcast endpoint. WebSocket upgrades check
+  `Origin`, but that only blocks disallowed cross-site browser upgrades; it is
+  not authentication and does not cover the HTTP API. Before any public
+  deployment, add a separate authorization pass for HTTP mutations and
+  broadcasts (and decide how sockets are authorized).
 - **Global broadcast.** All clients share room id `"0"`; broadcasts are not
   scoped per room.
 - **Static interviewer roster.** The list is committed in code; changing it

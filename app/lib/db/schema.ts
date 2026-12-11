@@ -18,9 +18,18 @@ export const interviewers = sqliteTable("interviewers", {
 
 export const interviewees = sqliteTable("interviewees", {
 	id: integer("id").primaryKey({ autoIncrement: true }),
-	name: text("name").notNull()
+	name: text("name").notNull(),
+});
+
+// Monotonic revision per realtime channel. Kept separate from `interviewers`
+// so clearing the roster never removes or resets the revision.
+export const realtimeChannels = sqliteTable("realtime_channels", {
+	id: text("id").primaryKey(),
+	revision: integer("revision").notNull().default(0),
 });
 
 export type Interviewer = typeof interviewers.$inferSelect;
 
 export type Interviewees = typeof interviewees.$inferSelect;
+
+export type RealtimeChannel = typeof realtimeChannels.$inferSelect;

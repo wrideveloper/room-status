@@ -11,6 +11,13 @@ allowBuilds:
   workerd: true
 
 # Security overrides (same-major, dev-only).
+minimumReleaseAgeExclude:
+  - '@cloudflare/vitest-plugin@1.11.2'
+  - '@cloudflare/workerd-linux-64@1.20261208.1'
+  - '@cloudflare/workers-types@5.20261208.1'
+  - miniflare@5.20261208.0
+  - workerd@1.20261208.1
+
 overrides:
   # Patched esbuild (transitively pulled by @esbuild-kit via drizzle-kit).
   esbuild@<=0.24.2: ^0.25.0

@@ -1,10 +1,14 @@
+import { eq } from "drizzle-orm";
+import { House, Monitor } from "lucide-react";
+import { useEffect } from "react";
 import {
 	type ActionFunctionArgs,
 	type MetaFunction,
 	redirect,
 	useNavigate,
 } from "react-router";
-import { useEffect } from "react";
+import { NavLinks } from "~/components/nav-links";
+import { Button } from "~/components/ui/button";
 import { Label } from "~/components/ui/label";
 import {
 	Select,
@@ -15,14 +19,11 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "~/components/ui/select";
-import { Button } from "~/components/ui/button";
-import { NavLinks } from "~/components/nav-links";
-import { House, Monitor } from "lucide-react";
-import { getDb } from "~/lib/db/client";
-import { notifyRoomStatus } from "~/lib/server/notify.server";
-import { eq } from "drizzle-orm";
-import { interviewers } from "~/lib/db/schema";
 import { INTERVIEWERS } from "~/lib/data/interviewer";
+import { getDb } from "~/lib/db/client";
+import { interviewers } from "~/lib/db/schema";
+import { notifyRoomStatusSafely } from "~/lib/server/notify.server";
+import { registerInterviewer } from "~/lib/server/util.server";
 import { getStoredInterviewerId } from "~/lib/utils";
 
 export const meta: MetaFunction = () => {
@@ -119,7 +120,7 @@ export async function action(args: ActionFunctionArgs) {
 	const form = await args.request.formData();
 	const { id, name } = JSON.parse(form.get("name") as string);
 
-	// check if the interviewer already exists
+	// Already registered: keep the existing session and its revision untouched.
 	const interviewer = await db
 		.select()
 		.from(interviewers)
@@ -127,14 +128,18 @@ export async function action(args: ActionFunctionArgs) {
 
 	if (interviewer.length > 0) return redirect(`/room/${id}`);
 
-	await db.insert(interviewers).values({
-		id,
-		name,
-		room: form.get("room") as string,
-		status: "idle",
-		interviewee: null,
+	// The insert and revision bump commit in one transaction. The redirect is
+	// based on that committed write, so a failed fanout cannot undo registration.
+	const revision = await registerInterviewer(
+		{ id, name, room: form.get("room") as string },
+		db,
+	);
+
+	await notifyRoomStatusSafely({
+		route: "register._index:register",
+		revision,
+		db,
 	});
 
-	await notifyRoomStatus();
 	return redirect(`/room/${id}`);
 }

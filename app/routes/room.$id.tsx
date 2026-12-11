@@ -1,22 +1,21 @@
+import { eq } from "drizzle-orm";
+import { House, Monitor } from "lucide-react";
+import { useEffect, useState } from "react";
 import {
 	type ActionFunctionArgs,
 	type LoaderFunctionArgs,
 	type MetaFunction,
-	data as routeData,
 	redirect,
+	data as routeData,
 } from "react-router";
-import { useLoaderData, useFetcher, useBlocker } from "react-router";
-import { eq } from "drizzle-orm";
-import { Button } from "~/components/ui/button";
-import { Input } from "~/components/ui/input";
-import { Label } from "~/components/ui/label";
 import {
-	Dialog,
-	DialogContent,
-	DialogDescription,
-	DialogHeader,
-	DialogTitle,
-} from "~/components/ui/dialog";
+	useBlocker,
+	useFetcher,
+	useLoaderData,
+	useRevalidator,
+} from "react-router";
+import Dino from "~/components/features/dino";
+import { NavLinks } from "~/components/nav-links";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -26,27 +25,119 @@ import {
 	AlertDialogHeader,
 	AlertDialogTitle,
 } from "~/components/ui/alert-dialog";
-import { getDb } from "~/lib/db/client";
+import { Button } from "~/components/ui/button";
+import {
+	Dialog,
+	DialogContent,
+	DialogDescription,
+	DialogHeader,
+	DialogTitle,
+} from "~/components/ui/dialog";
+import { Input } from "~/components/ui/input";
+import { Label } from "~/components/ui/label";
 import { Notification } from "~/components/ui/notification";
-import { subscribeToRoom } from "~/lib/realtime";
-import { notifyRoomStatus } from "~/lib/server/notify.server";
-import { 
-	interviewers, 
-	interviewees, 
-} from "~/lib/db/schema";
+import { getDb } from "~/lib/db/client";
+import { interviewees, interviewers } from "~/lib/db/schema";
+import { type ConnectionState, subscribeToRoom } from "~/lib/realtime";
+import { notifyRoomStatusSafely } from "~/lib/server/notify.server";
+import {
+	markInterviewerBreak,
+	removeInterviewer,
+	resetInterviewer,
+	startInterview,
+} from "~/lib/server/util.server";
 import {
 	clearStoredInterviewerId,
 	parseEmbedURL,
 	setStoredInterviewerId,
 } from "~/lib/utils";
-import Dino from "~/components/features/dino";
-import { useEffect, useState } from "react";
-import { House, Monitor } from "lucide-react";
-import { NavLinks } from "~/components/nav-links";
 
 // const TIME = 20 * 60;
 const TIME: number = 15 * 60; // change to 15 minutes instead of 20
 const BREAK_TIME = 2 * 60;
+
+export interface ConnectionView {
+	label: string;
+	hint: string;
+	dotClassName: string;
+	pingClassName: string;
+	textClassName: string;
+	pulse: boolean;
+}
+
+// Connection copy is intentionally best-effort: a live socket means the
+// browser is connected to the channel, not that every message is guaranteed to
+// arrive at every client.
+const CONNECTION_VIEWS = {
+	connecting: {
+		label: "Menghubungkan",
+		hint: "Menyambungkan ke update realtime. Pesan bisa tertunda atau tidak sampai.",
+		dotClassName: "bg-amber-500",
+		pingClassName: "bg-amber-500",
+		textClassName: "text-amber-600",
+		pulse: false,
+	},
+	open: {
+		label: "Terhubung",
+		hint: "Update realtime aktif. Pengiriman pesan bersifat best-effort, jadi bisa tertunda atau tidak sampai.",
+		dotClassName: "bg-emerald-500",
+		pingClassName: "bg-emerald-500",
+		textClassName: "text-emerald-600",
+		pulse: true,
+	},
+	reconnecting: {
+		label: "Menyambung ulang",
+		hint: "Koneksi realtime sedang dipulihkan. Pesan bisa tertunda atau tidak sampai.",
+		dotClassName: "bg-amber-500",
+		pingClassName: "bg-amber-500",
+		textClassName: "text-amber-600",
+		pulse: true,
+	},
+	offline: {
+		label: "Offline",
+		hint: "Koneksi realtime terputus. Pesan bisa tertunda atau tidak sampai.",
+		dotClassName: "bg-red-500",
+		pingClassName: "bg-red-500",
+		textClassName: "text-red-600",
+		pulse: false,
+	},
+} satisfies Record<ConnectionState, ConnectionView>;
+
+export function connectionView(state: ConnectionState): ConnectionView {
+	return CONNECTION_VIEWS[state];
+}
+
+export interface InterviewerConsoleHandlers {
+	onBroadcast: (message: string) => void;
+	onState: (state: ConnectionState) => void;
+	onResync?: () => void;
+}
+
+// Owns the console's single room subscription. The realtime layer reconnects
+// internally, so a broadcast handler registered here keeps receiving messages
+// on replacement sockets; onResync runs on every open so missed status updates
+// can be refetched.
+export function subscribeInterviewerConsole(
+	handlers: InterviewerConsoleHandlers,
+	subscribe: typeof subscribeToRoom = subscribeToRoom,
+): () => void {
+	return subscribe(
+		(message) => {
+			if (message.type === "broadcast") handlers.onBroadcast(message.message);
+		},
+		{
+			onState: handlers.onState,
+			onOpen: () => handlers.onResync?.(),
+		},
+	);
+}
+
+// A single owned interval makes Strict Mode setup/cleanup/setup replay leave
+// exactly one ticker running.
+export function startTicker(onTick: () => void, intervalMs = 1000): () => void {
+	const interval = setInterval(onTick, intervalMs);
+	return () => clearInterval(interval);
+}
 
 function computeTimeLeft(startedAt: number | null): number {
 	return startedAt === null
@@ -85,10 +176,16 @@ export async function loader({ params }: LoaderFunctionArgs) {
 export default function RoomPage() {
 	const data = useLoaderData<typeof loader>();
 	const fetcher = useFetcher();
+	const revalidator = useRevalidator();
+	const [connectionState, setConnectionState] =
+		useState<ConnectionState>("connecting");
+	const connection = connectionView(connectionState);
 
 	const [showTimeAlert, setShowTimeAlert] = useState(false);
-	const [showMissingIntervieweeAlert, setShowMissingIntervieweeAlert] = useState(false);
-	const [showActiveInterviewAlert, setShowActiveInterviewAlert] = useState(false);
+	const [showMissingIntervieweeAlert, setShowMissingIntervieweeAlert] =
+		useState(false);
+	const [showActiveInterviewAlert, setShowActiveInterviewAlert] =
+		useState(false);
 	const [hasShownAlert, setHasShownAlert] = useState(false);
 	const [showBroadcastAlert, setShowBroadcastAlert] = useState(false);
 	const [broadcastMessage, setBroadcastMessage] = useState("");
@@ -124,8 +221,7 @@ export default function RoomPage() {
 	// Tick the break countdown while break time remains.
 	useEffect(() => {
 		if (!isBreak) return;
-		const interval = setInterval(() => setBreakTime((prev) => Math.max(prev - 1, 0)), 1000);
-		return () => clearInterval(interval);
+		return startTicker(() => setBreakTime((prev) => Math.max(prev - 1, 0)));
 	}, [isBreak]);
 
 	useEffect(() => {
@@ -135,7 +231,6 @@ export default function RoomPage() {
 		formData.append("_action", "reset");
 		fetcher.submit(formData, { method: "post" });
 	}, [isBreak, breakTime, fetcher.state, fetcher.submit]);
-
 
 	// Persist the active session so `/` and `/register` can redirect back here,
 	// and clear it when the interviewer row is gone (e.g. PULANG / 404).
@@ -160,8 +255,7 @@ export default function RoomPage() {
 	// Tick the countdown while the interview is active.
 	useEffect(() => {
 		if (!isInterviewActive) return;
-		const interval = setInterval(() => setTimeLeft((prev) => prev - 1), 1000);
-		return () => clearInterval(interval);
+		return startTicker(() => setTimeLeft((prev) => prev - 1));
 	}, [isInterviewActive]);
 
 	// Fire the "time's up" alert once, even if the page reloaded past zero.
@@ -172,18 +266,20 @@ export default function RoomPage() {
 		}
 	}, [isInterviewActive, timeLeft, hasShownAlert]);
 
+	// One subscription for the whole console session. The realtime layer owns
+	// reconnects, so broadcasts keep arriving on replacement sockets. Resync on
+	// every open refreshes the server-authoritative status without touching the
+	// interview start anchor.
 	useEffect(() => {
-		const unsubscribe = subscribeToRoom((message) => {
-			if (message.type === "broadcast") {
-				setBroadcastMessage(message.message);
+		return subscribeInterviewerConsole({
+			onBroadcast: (message) => {
+				setBroadcastMessage(message);
 				setShowBroadcastAlert(true);
-			}
+			},
+			onState: setConnectionState,
+			onResync: revalidator.revalidate,
 		});
-
-		return () => {
-			unsubscribe();
-		};
-	}, []);
+	}, [revalidator.revalidate]);
 
 	// Warn before the tab is closed or reloaded.
 	useEffect(() => {
@@ -255,7 +351,6 @@ export default function RoomPage() {
 
 	return (
 		<div className="min-h-[90vh] flex justify-center items-center">
-
 			<NavLinks
 				className="fixed top-4 left-4 z-20"
 				items={[
@@ -273,10 +368,26 @@ export default function RoomPage() {
 			</form>
 
 			<main className="mx-auto max-w-fit min-w-[24rem] mt-10 p-6 border rounded-[1rem] bg-white">
-				<span className="relative flex size-3 float-right">
-					<span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-75" />
-					<span className="relative inline-flex size-3 rounded-full bg-emerald-500" />
-				</span>
+				<output
+					className="float-right flex items-center gap-2"
+					title={connection.hint}
+					data-connection-state={connectionState}
+				>
+					<span className="relative flex size-3" aria-hidden="true">
+						{connection.pulse && (
+							<span
+								className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 ${connection.pingClassName}`}
+							/>
+						)}
+						<span
+							className={`relative inline-flex size-3 rounded-full ${connection.dotClassName}`}
+						/>
+					</span>
+					<span className={`text-xs font-semibold ${connection.textClassName}`}>
+						{connection.label}
+					</span>
+					<span className="sr-only">{connection.hint}</span>
+				</output>
 				<h1 className="text-center font-semibold text-[1.8rem] mt-4 text-slate-800">
 					Welcome
 				</h1>
@@ -361,22 +472,24 @@ export default function RoomPage() {
 								</DialogTitle>
 								<DialogDescription>
 									{data.interviewer?.name} -{" "}
-									{data.interviewer?.interviewee ||
-										"Belum ada interviewee"}{" "}
-									| {data.interviewer?.room.toUpperCase()}
+									{data.interviewer?.interviewee || "Belum ada interviewee"} |{" "}
+									{data.interviewer?.room.toUpperCase()}
 								</DialogDescription>
 							</div>
 							<div className="flex items-center gap-4">
-
 								{!isFinished && (
 									<>
 										<div className="flex items-center gap-2">
-											<div className={`w-3 h-3 rounded-full ${isTimeout ? 'bg-red-500' : 'bg-green-500 animate-pulse'}`} />
+											<div
+												className={`w-3 h-3 rounded-full ${isTimeout ? "bg-red-500" : "bg-green-500 animate-pulse"}`}
+											/>
 											<span className="text-sm font-medium">
-												{isTimeout ? 'Timeout' : 'Live'}
+												{isTimeout ? "Timeout" : "Live"}
 											</span>
 										</div>
-										<div className={`text-2xl font-bold tabular-nums ${isTimeout ? 'text-red-500' : 'text-green-500'}`}>
+										<div
+											className={`text-2xl font-bold tabular-nums ${isTimeout ? "text-red-500" : "text-green-500"}`}
+										>
 											{formatTime(timeLeft)}
 										</div>
 									</>
@@ -393,14 +506,14 @@ export default function RoomPage() {
 						</div>
 					</DialogHeader>
 					<div className="flex-1 overflow-hidden rounded-md border">
-					<iframe
-						title="Interview form"
-						src={iframeURL ?? ""}
-						className="h-full w-full border-0"
-						loading="lazy"
-					>
-						Loading...
-					</iframe>
+						<iframe
+							title="Interview form"
+							src={iframeURL ?? ""}
+							className="h-full w-full border-0"
+							loading="lazy"
+						>
+							Loading...
+						</iframe>
 					</div>
 				</DialogContent>
 			</Dialog>
@@ -410,8 +523,12 @@ export default function RoomPage() {
 					className="max-w-md text-center"
 					onPointerDownOutside={(e) => e.preventDefault()}
 					onEscapeKeyDown={(e) => e.preventDefault()}
-					onKeyDown={(e) => { if (e.code === "Space") e.preventDefault() }}
-					onKeyUp={(e) => { if (e.code === "Space") e.preventDefault() }}
+					onKeyDown={(e) => {
+						if (e.code === "Space") e.preventDefault();
+					}}
+					onKeyUp={(e) => {
+						if (e.code === "Space") e.preventDefault();
+					}}
 				>
 					<DialogHeader className="items-center text-center">
 						<div className="flex items-start justify-between gap-4 w-full">
@@ -482,7 +599,8 @@ export default function RoomPage() {
 					<AlertDialogHeader>
 						<AlertDialogTitle>Interview masih berlangsung</AlertDialogTitle>
 						<AlertDialogDescription>
-							Selesaikan sesi interview terlebih dahulu sebelum mengambil waktu istirahat.
+							Selesaikan sesi interview terlebih dahulu sebelum mengambil waktu
+							istirahat.
 						</AlertDialogDescription>
 					</AlertDialogHeader>
 					<AlertDialogFooter>
@@ -528,8 +646,8 @@ export default function RoomPage() {
 					<AlertDialogHeader>
 						<AlertDialogTitle>Keluar dari sesi interview?</AlertDialogTitle>
 						<AlertDialogDescription>
-							Sesi interview sedang berlangsung. Kalau keluar, sesi tetap berjalan
-							tapi kamu harus membuka ulang halaman ini.
+							Sesi interview sedang berlangsung. Kalau keluar, sesi tetap
+							berjalan tapi kamu harus membuka ulang halaman ini.
 						</AlertDialogDescription>
 					</AlertDialogHeader>
 					<AlertDialogFooter>
@@ -550,37 +668,33 @@ export default function RoomPage() {
 	);
 }
 
-async function setBreakStatus(id: string) {
-	const db = getDb();
-	await db
-		.update(interviewers)
-		.set({
-			status: "break",
-			interviewee: null,
-			interview_started_at: null,
-			updated_at: Date.now(),
-		})
-		.where(eq(interviewers.id, id))
-		.execute();
+// Commits the interviewer mutation and its revision bump in one transaction,
+// then publishes the returned committed revision. Notification is best-effort:
+// the shared wrapper logs a DO/SSE failure with route and revision context but
+// never rejects, so the committed action result is always preserved. The
+// defensive catch keeps that guarantee if the wrapper contract is ever broken;
+// it never retries the mutation or notification.
+async function commitAndNotify(
+	route: string,
+	commit: () => Promise<number>,
+): Promise<number> {
+	const revision = await commit();
+	await notifyRoomStatusSafely({ route, revision }).catch((error) => {
+		console.error(
+			`[notify] status notification wrapper rejected (route=${route}, revision=${revision})`,
+			{ error: error instanceof Error ? error.name : typeof error },
+		);
+	});
+	return revision;
+}
 
-	await notifyRoomStatus();
+async function setBreakStatus(id: string) {
+	await commitAndNotify("room.$id:break", () => markInterviewerBreak({ id }));
 	return { id };
 }
 
 async function resetRoom(id: string) {
-	const db = getDb();
-	await db
-		.update(interviewers)
-		.set({
-			status: "idle",
-			interviewee: null,
-			interview_started_at: null,
-			updated_at: Date.now(),
-		})
-		.where(eq(interviewers.id, id))
-		.execute();
-
-	await notifyRoomStatus();
+	await commitAndNotify("room.$id:reset", () => resetInterviewer({ id }));
 	return { id };
 }
 
@@ -589,38 +703,30 @@ export async function action({ request, params }: ActionFunctionArgs) {
 	const id = params.id as string;
 
 	switch (form.get("_action")) {
-		case "update": return updateInterviewee(id, form);
-		case "quit": return quitRoom(id);
-		case "break": return setBreakStatus(id);
-		case "reset": return resetRoom(id);
+		case "update":
+			return updateInterviewee(id, form);
+		case "quit":
+			return quitRoom(id);
+		case "break":
+			return setBreakStatus(id);
+		case "reset":
+			return resetRoom(id);
 	}
 
 	return { id };
 }
 
 async function updateInterviewee(id: string, form: FormData) {
-	const db = getDb();
 	const interviewee = form.get("interviewee") as string;
 
-	await db
-		.update(interviewers)
-		.set({
-			status: "interviewing",
-			interviewee: interviewee,
-			interview_started_at: Date.now(),
-			updated_at: Date.now(),
-		})
-		.where(eq(interviewers.id, id))
-		.execute();
-
-	await notifyRoomStatus();
+	await commitAndNotify("room.$id:update", () =>
+		startInterview({ id, interviewee }),
+	);
 
 	return { id };
 }
 
 async function quitRoom(id: string) {
-	const db = getDb();
-	await db.delete(interviewers).where(eq(interviewers.id, id)).execute();
-	await notifyRoomStatus();
+	await commitAndNotify("room.$id:quit", () => removeInterviewer({ id }));
 	return redirect("/");
 }
