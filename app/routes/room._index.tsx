@@ -1,6 +1,6 @@
 import type { MetaFunction } from "react-router";
 import { useLoaderData } from "react-router";
-import { fetchInterviewersGroupedByRoom } from "~/lib/server/util.server";
+import { fetchRevisionedSnapshot } from "~/lib/server/util.server";
 import type { Interviewer } from "~/lib/db/schema";
 import { cn } from "~/lib/utils";
 import { intervalToDuration } from "date-fns";
@@ -15,7 +15,8 @@ import {
  	AlertDialogHeader,
  	AlertDialogTitle,
 } from "~/components/ui/alert-dialog";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ConnectionState } from "~/lib/realtime";
 import { subscribeToRoom } from "~/lib/realtime";
 import { NavLinks } from "~/components/nav-links";
 
@@ -40,6 +41,129 @@ const LEGEND = [
 	},
 ];
 
+export type RoomSnapshot = {
+	revision: number;
+	interviewersByRoom: Record<string, Interviewer[]>;
+};
+
+export type MonitorIndicatorState =
+	| "connecting"
+	| "live"
+	| "reconnecting"
+	| "offline"
+	| "stale";
+
+export type MonitorIndicator = {
+	state: MonitorIndicatorState;
+	label: string;
+	dotClass: string;
+};
+
+// A revision is a finite non-negative integer. Anything else ("7", NaN,
+// Infinity, negatives, fractions) is malformed and must never advance state.
+export function parseRevision(value: unknown): number | null {
+	if (
+		typeof value === "number" &&
+		Number.isFinite(value) &&
+		Number.isInteger(value) &&
+		value >= 0
+	) {
+		return value;
+	}
+	return null;
+}
+
+function isInterviewersByRoom(
+	value: unknown,
+): value is Record<string, Interviewer[]> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	return Object.values(value).every((rows) => Array.isArray(rows));
+}
+
+// Normalizes a pushed or fetched snapshot. Realtime frames are already deeply
+// validated by the message guards; this boundary still rejects malformed
+// revisions and non-grouped payloads coming back from the HTTP resync.
+export function readSnapshot(value: unknown): RoomSnapshot | null {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return null;
+	}
+	const record = value as Record<string, unknown>;
+	const revision = parseRevision(record.revision);
+	if (revision === null) return null;
+	if (!isInterviewersByRoom(record.interviewersByRoom)) return null;
+	return { revision, interviewersByRoom: record.interviewersByRoom };
+}
+
+export type MonitorStore = {
+	snapshot(): RoomSnapshot;
+	applyStatus(revision: unknown, interviewersByRoom: unknown): boolean;
+	beginResync(): number;
+	applyResync(generation: number, value: unknown): boolean;
+};
+
+// Single ordering gate for every state change: pushed frames, loader
+// revalidation, and HTTP resync responses all pass through here. The initial
+// loader revision is the baseline, so a first revision-0 resync is treated as
+// an equal duplicate (the loader already has that data) rather than an update.
+export function createMonitorStore(initial: RoomSnapshot): MonitorStore {
+	let current = initial;
+	let generation = 0;
+
+	function apply(value: unknown): boolean {
+		const next = readSnapshot(value);
+		if (next === null || next.revision <= current.revision) return false;
+		current = next;
+		return true;
+	}
+
+	return {
+		snapshot: () => current,
+		applyStatus(revision, interviewersByRoom) {
+			return apply({ revision, interviewersByRoom });
+		},
+		beginResync() {
+			generation += 1;
+			return generation;
+		},
+		applyResync(candidate, value) {
+			if (candidate !== generation) return false;
+			return apply(value);
+		},
+	};
+}
+
+export function monitorIndicator(
+	connection: ConnectionState,
+	hasLiveSnapshot: boolean,
+): MonitorIndicator {
+	switch (connection) {
+		case "connecting":
+			return {
+				state: "connecting",
+				label: "Menghubungkan…",
+				dotClass: "bg-slate-400",
+			};
+		case "open":
+			return { state: "live", label: "Live", dotClass: "bg-emerald-500" };
+		case "reconnecting":
+			return {
+				state: "reconnecting",
+				label: "Menyambung ulang…",
+				dotClass: "bg-yellow-500",
+			};
+		case "offline":
+			return hasLiveSnapshot
+				? {
+						state: "stale",
+						label: "Offline — menampilkan data terakhir",
+						dotClass: "bg-red-500",
+					}
+				: { state: "offline", label: "Offline", dotClass: "bg-red-500" };
+	}
+}
+
 export const meta: MetaFunction = () => {
 	return [
 		{ title: "Room Status" },
@@ -48,59 +172,123 @@ export const meta: MetaFunction = () => {
 };
 
 export async function loader() {
-	const interviewersByRoom = await fetchInterviewersGroupedByRoom();
-	return { interviewersByRoom };
+	// Revision and roster come from one committed read, so the first client
+	// render and every later resync speak the same revisioned contract.
+	return fetchRevisionedSnapshot();
 }
 
 export default function Index() {
- 	const data = useLoaderData<typeof loader>();
- 	const [liveData, setLiveData] = useState<{
- 		interviewersByRoom: Record<string, Interviewer[]>;
- 	} | null>(null);
- 	const [isResetting, setIsResetting] = useState(false);
- 	const [isResetDialogOpen, setIsResetDialogOpen] = useState(false);
- 	const [resetError, setResetError] = useState<string | null>(null);
+	const data = useLoaderData<typeof loader>();
+	const [store] = useState(() =>
+		createMonitorStore({
+			revision: data.revision,
+			interviewersByRoom: data.interviewersByRoom,
+		}),
+	);
+	const [liveData, setLiveData] = useState<RoomSnapshot | null>(null);
+	const [connection, setConnection] = useState<ConnectionState>("connecting");
+	const [isResetting, setIsResetting] = useState(false);
+	const [isResetDialogOpen, setIsResetDialogOpen] = useState(false);
+	const [resetError, setResetError] = useState<string | null>(null);
+	const abortRef = useRef<AbortController | null>(null);
 
+	// Every write goes through the ordering gate; nothing sets liveData directly.
+	const applyStatus = useCallback(
+		(revision: unknown, interviewersByRoom: unknown): boolean => {
+			if (!store.applyStatus(revision, interviewersByRoom)) return false;
+			setLiveData(store.snapshot());
+			return true;
+		},
+		[store],
+	);
+
+	// Each resync gets a request generation plus its own AbortController. A
+	// response is applied only while its generation is still current and its
+	// revision is newer than the last realtime snapshot already applied.
+	const resync = useCallback(
+		async (signal?: AbortSignal) => {
+			if (signal?.aborted) return;
+
+			const generation = store.beginResync();
+			const controller = new AbortController();
+			const abort = () => controller.abort();
+			signal?.addEventListener("abort", abort);
+
+			abortRef.current?.abort();
+			abortRef.current = controller;
+
+			try {
+				const response = await fetch("/api/room", {
+					signal: controller.signal,
+				});
+				if (!response.ok) return;
+
+				const body: unknown = await response.json();
+				if (controller.signal.aborted) return;
+				if (!store.applyResync(generation, body)) return;
+
+				setLiveData(store.snapshot());
+			} catch {
+				// Keep the last known snapshot on transient network errors.
+			} finally {
+				signal?.removeEventListener("abort", abort);
+				if (abortRef.current === controller) abortRef.current = null;
+			}
+		},
+		[store],
+	);
+
+	// A loader revalidation is authoritative for its revision but still ordered.
+	useEffect(() => {
+		applyStatus(data.revision, data.interviewersByRoom);
+	}, [applyStatus, data.revision, data.interviewersByRoom]);
 
 	useEffect(() => {
-		const resync = async () => {
-			try {
-				const res = await fetch("/api/room");
-				if (res.ok) setLiveData(await res.json());
-			} catch {
-				// keep last known state on transient errors
-			}
-		};
-
-		return subscribeToRoom(
+		const unsubscribe = subscribeToRoom(
 			(message) => {
 				if (message.type === "status") {
-					setLiveData({ interviewersByRoom: message.interviewersByRoom });
+					if (message.revision <= store.snapshot().revision) return;
+					applyStatus(message.revision, message.interviewersByRoom);
 				}
 			},
-			{ onOpen: resync },
+			{
+				onOpen: (signal) => resync(signal),
+				onState: setConnection,
+			},
 		);
-	}, []);
 
- 	const handleResetRequest = () => {
- 		setResetError(null);
- 		setIsResetDialogOpen(true);
- 	};
+		return () => {
+			abortRef.current?.abort();
+			abortRef.current = null;
+			unsubscribe();
+		};
+	}, [applyStatus, resync, store.snapshot]);
 
- 	const handleResetConfirmed = async () => {
- 		setIsResetting(true);
- 		try {
- 			const response = await fetch("/api/room", { method: "DELETE" });
- 			if (!response.ok) throw new Error("Reset failed");
- 			setLiveData({ interviewersByRoom: {} });
- 			setIsResetDialogOpen(false);
- 		} catch {
- 			setResetError("Gagal menghapus entry interview. Coba lagi.");
- 			setIsResetDialogOpen(true);
- 		} finally {
- 			setIsResetting(false);
- 		}
- 	};
+	const handleResetRequest = () => {
+		setResetError(null);
+		setIsResetDialogOpen(true);
+	};
+
+	const handleResetConfirmed = async () => {
+		setIsResetting(true);
+		try {
+			const response = await fetch("/api/room", { method: "DELETE" });
+			if (!response.ok) throw new Error("Reset failed");
+			setIsResetDialogOpen(false);
+
+			// DELETE-all commits a newer revision but responds 204 without a body.
+			// Re-read the authoritative snapshot instead of clearing local state
+			// optimistically, so the mutation cannot bypass revision ordering.
+			await resync();
+		} catch {
+			setResetError("Gagal menghapus entry interview. Coba lagi.");
+			setIsResetDialogOpen(true);
+		} finally {
+			setIsResetting(false);
+		}
+	};
+
+	const indicator = monitorIndicator(connection, liveData !== null);
 
 	return (
 		<div className="min-h-screen pt-16">
@@ -118,6 +306,17 @@ export default function Index() {
 				<p className="text-lg text-slate-600">
 					Pantau status tiap ruangan dan interviewer secara real-time.
 				</p>
+				<output
+					aria-live="polite"
+					data-state={indicator.state}
+					className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-1 text-sm font-medium text-slate-700 shadow-sm"
+				>
+					<span
+						className={`inline-block size-2.5 rounded-full ${indicator.dotClass}`}
+						aria-hidden="true"
+					/>
+					{indicator.label}
+				</output>
 				<ul className="mt-2 flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
 					{LEGEND.map(({ dot, color, label, text }) => (
 						<li key={label} className="flex items-center gap-2 text-slate-700">

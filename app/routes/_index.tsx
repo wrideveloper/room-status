@@ -62,9 +62,16 @@ export default function LandingPage() {
 			if (!response.ok) throw new Error("Broadcast failed");
 			setMessage("");
 			setIsBroadcastOpen(false);
-			setAlert({ message: "Broadcast berhasil dikirim.", variant: "success" });
+			setAlert({
+				message:
+					"Broadcast diterima server. Pengiriman ke interviewer bersifat best-effort.",
+				variant: "success",
+			});
 		} catch {
-			setAlert({ message: "Pesan broadcast gagal dikirim.", variant: "error" });
+			setAlert({
+				message: "Server gagal menerima broadcast.",
+				variant: "error",
+			});
 		} finally {
 			setIsSending(false);
 		}
@@ -120,7 +127,8 @@ export default function LandingPage() {
 							Kirim broadcast
 						</DialogTitle>
 						<DialogDescription className="text-center text-md">
-							Pesan ini akan dikirim ke <b>semua</b> interviewer
+							Server akan meneruskan pesan ini secara best-effort ke interviewer
+							yang sedang terhubung
 						</DialogDescription>
 					</DialogHeader>
 					<form onSubmit={handleBroadcast} className="space-y-5">
